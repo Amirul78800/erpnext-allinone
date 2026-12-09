@@ -17,11 +17,11 @@
   },
   {
     "url": "https://github.com/frappe/crm",
-    "branch": "main"
+    "branch": "version-16"
   },
   {
     "url": "https://github.com/frappe/helpdesk",
-    "branch": "main"
+    "branch": "version-16"
   },
   {
     "url": "https://github.com/frappe/insights",
