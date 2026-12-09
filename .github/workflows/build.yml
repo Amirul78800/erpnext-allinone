@@ -22,17 +22,14 @@ env:
   NODE_VERSION: "24.12.0"
 
 jobs:
-  build:
+  prepare:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      date: ${{ steps.date.outputs.d }}
     steps:
       - name: Checkout this repo
         uses: actions/checkout@v5
-
-      - name: Checkout frappe_docker (build source)
-        uses: actions/checkout@v5
-        with:
-          repository: frappe/frappe_docker
-          path: frappe_docker
 
       - name: Validate apps.json and log app commits
         env:
@@ -53,8 +50,34 @@ jobs:
           done < <(jq -r '.[] | "\(.url) \(.branch)"' apps.json)
           exit $fail
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+      - name: Compute date tag
+        id: date
+        run: echo "d=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.arch }})
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v5
+
+      - name: Checkout frappe_docker (build source)
+        uses: actions/checkout@v5
+        with:
+          repository: frappe/frappe_docker
+          path: frappe_docker
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -65,20 +88,16 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Compute date tag
-        id: date
-        run: echo "d=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
-
-      - name: Build and push image
+      - name: Build and push image by digest
+        id: build
         uses: docker/build-push-action@v7
         with:
           context: frappe_docker
           file: frappe_docker/images/layered/Containerfile
-          push: true
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ matrix.platform }}
           no-cache: ${{ github.event_name == 'schedule' }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
           build-args: |
             FRAPPE_PATH=${{ env.FRAPPE_PATH }}
             FRAPPE_BRANCH=${{ env.FRAPPE_BRANCH }}
@@ -86,12 +105,73 @@ jobs:
             NODE_VERSION=${{ env.NODE_VERSION }}
           secret-files: |
             apps_json=apps.json
-          tags: |
-            ${{ env.IMAGE }}:${{ github.sha }}
-            ${{ env.IMAGE }}:${{ github.ref_name }}
-            ${{ github.ref_name == 'main' && format('{0}:v16-{1}', env.IMAGE, steps.date.outputs.d) || '' }}
-            ${{ github.ref_name == 'main' && format('{0}:v16', env.IMAGE) || '' }}
-            ${{ github.ref_name == 'main' && format('{0}:latest', env.IMAGE) || '' }}
+          tags: ${{ env.IMAGE }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          test -n "$digest" || { echo "::error::Build digest output is empty"; exit 1; }
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v5
+
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: digests-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Create multi-arch manifest and push
+        run: |
+          set -euo pipefail
+          tags=(
+            --tag "${{ env.IMAGE }}:${{ github.sha }}"
+            --tag "${{ env.IMAGE }}:${{ github.ref_name }}"
+          )
+          if [ "${{ github.ref_name }}" = "main" ]; then
+            tags+=(
+              --tag "${{ env.IMAGE }}:v16-${{ needs.prepare.outputs.date }}"
+              --tag "${{ env.IMAGE }}:v16"
+              --tag "${{ env.IMAGE }}:latest"
+            )
+          fi
+          sources=()
+          for f in /tmp/digests/*; do
+            digest="$(basename "$f")"
+            sources+=("${{ env.IMAGE }}@sha256:${digest}")
+          done
+          if [ "${#sources[@]}" -ne 2 ]; then
+            echo "::error::Expected 2 platform digests, found ${#sources[@]}"
+            exit 1
+          fi
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "${{ env.IMAGE }}:${{ github.sha }}"
 
       - name: Update Docker Hub Description
         if: github.ref_name == 'main'
