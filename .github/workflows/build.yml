@@ -96,8 +96,6 @@ jobs:
           file: frappe_docker/images/layered/Containerfile
           platforms: ${{ matrix.platform }}
           no-cache: ${{ github.event_name == 'schedule' }}
-          cache-from: type=gha,scope=${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
           build-args: |
             FRAPPE_PATH=${{ env.FRAPPE_PATH }}
             FRAPPE_BRANCH=${{ env.FRAPPE_BRANCH }}
